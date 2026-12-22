@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
+import xml.etree.ElementTree as ET
 from dataclasses import asdict
+from pathlib import Path
 
-from .compare import EXIT_ERROR, check_dns, compare_all, exit_code
-from .config import ConfigError, load_config
+from .compare import EXIT_DRIFT, EXIT_ERROR, RepoResult, check_dns, compare_all, exit_code
+from .config import Config, ConfigError, load_config
 from .inventory import make_source
 
 RESULT_WORDS = {0: "IN SYNC", 1: "DRIFT FOUND", 2: "ERRORS"}
@@ -70,6 +73,40 @@ def render_text(cfg, results, dns, code: int) -> str:
     return "\n".join(out)
 
 
+def _junit_report(results: list[RepoResult], fail_on: str) -> ET.Element:
+    suite = ET.Element("testsuite", name="artifact-replication-check", tests=str(len(results)))
+    for repo in results:
+        # ElementTree escapes markup but not characters forbidden in XML 1.0.
+        name = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]",
+                      "\ufffd", repo.name)
+        case = ET.SubElement(suite, "testcase", classname="replication", name=name)
+        code = exit_code([repo], None, fail_on, "pre")
+        summary = (f"{repo.status}: missing={len(repo.missing)}, extra={len(repo.extra)}, "
+                   f"digest mismatches={len(repo.digest_mismatch)}")
+        if code == EXIT_ERROR:
+            # Keep endpoint URLs and other diagnostics in the CLI output, not CI artifacts.
+            ET.SubElement(case, "error", message="Repository check failed; see CLI output")
+        elif code == EXIT_DRIFT:
+            ET.SubElement(case, "failure", message=summary)
+        ET.SubElement(case, "system-out").text = summary
+    suite.set("failures", str(len(suite.findall("testcase/failure"))))
+    suite.set("errors", str(len(suite.findall("testcase/error"))))
+    return suite
+
+
+def _check_report_path(path: Path, config_path: str, cfg: Config) -> None:
+    inputs = [Path(config_path)]
+    for site in (cfg.source, cfg.target):
+        if site.kind == "generic" and not site.url.startswith(("http://", "https://")):
+            inputs.append(Path(site.url))
+    destination = path.resolve()
+    if path.exists() and not path.is_file():
+        raise ValueError(f"{path} is not a regular file")
+    for src in inputs:
+        if destination == src.resolve() or (path.exists() and src.exists() and path.samefile(src)):
+            raise ValueError(f"{path} is an input file")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="artifact-replication-check",
@@ -78,6 +115,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("-c", "--config", required=True, help="path to the YAML config")
     p.add_argument("--json", action="store_true", help="print a JSON report")
+    p.add_argument("--junit", type=Path, metavar="PATH", help="also write a JUnit XML report")
     p.add_argument("--fail-on", choices=["missing", "digest", "any"], default="any",
                    help="which drift makes the exit code 1 (default: any)")
     p.add_argument("--digests", action="store_true",
@@ -102,6 +140,15 @@ def main(argv: list[str] | None = None) -> int:
                           cfg.repositories, cfg.compare_digests)
     dns = check_dns(cfg.dns, cfg.source.timeout) if cfg.dns else None
     code = exit_code(results, dns, args.fail_on, args.phase)
+
+    if args.junit:
+        try:
+            _check_report_path(args.junit, args.config, cfg)
+            suite = _junit_report(results, args.fail_on)
+            ET.ElementTree(suite).write(args.junit, encoding="utf-8", xml_declaration=True)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"cannot write JUnit report: {exc}", file=sys.stderr)
+            code = EXIT_ERROR
 
     if args.json:
         report = {
