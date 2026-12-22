@@ -3,6 +3,7 @@ import json
 import socket
 import threading
 import time
+import xml.etree.ElementTree as ET
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -131,6 +132,59 @@ def test_generic_mode_against_local_files(tmp_path, capsys):
     app, lib = report["repositories"]
     assert app["missing"] == ["1.1", "1.2"]
     assert lib["digest_mismatch"] == [{"tag": "2.0", "source": "sha256:a", "target": "sha256:b"}]
+
+
+def test_junit_repository_results(tmp_path, capsys):
+    name = 'libs/<one> & "two"'
+    source = {name: ["1"], "behind": ["2"], "changed": {"v1": "a"}, "absent": ["1"]}
+    target = {name: ["1"], "behind": [], "changed": {"v1": "b"}}
+    for path, repos in (("src.json", source), ("tgt.json", target)):
+        (tmp_path / path).write_text(json.dumps({"repositories": repos}))
+    cfg = write_config(tmp_path, {"type": "generic", "url": "src.json"},
+                       {"type": "generic", "url": "tgt.json"}, [*source, "unknown"],
+                       compare_digests=True)
+    xml = tmp_path / "report.xml"
+    code, report = run(capsys, "-c", cfg, "--junit", str(xml))
+    assert code == report["exit_code"] == 2
+    suite = ET.parse(xml).getroot()
+    assert suite.tag == "testsuite"
+    assert (suite.get("tests"), suite.get("failures"), suite.get("errors")) == ("5", "3", "1")
+    cases = suite.findall("testcase")
+    assert [c.get("name") for c in cases] == [*source, "unknown"]
+    assert cases[0].findtext("system-out").startswith("OK")
+    assert "missing=1" in cases[1].find("failure").get("message")
+    assert "digest mismatches=1" in cases[2].find("failure").get("message")
+    assert "MISSING" in cases[3].find("failure").get("message")
+    assert cases[4].find("error") is not None
+
+
+def test_junit_respects_fail_on_and_keeps_console_output(tmp_path, capsys):
+    (tmp_path / "src.json").write_text('{"repositories":{"app":["1"]}}')
+    (tmp_path / "tgt.json").write_text('{"repositories":{"app":["1","2"]}}')
+    cfg = write_config(tmp_path, {"type": "generic", "url": "src.json"},
+                       {"type": "generic", "url": "tgt.json"}, ["app"])
+    xml = tmp_path / "report.xml"
+    args = ["-c", cfg, "--junit", str(xml)]
+    assert main(args) == 1
+    assert "DRIFT FOUND" in capsys.readouterr().out
+    assert ET.parse(xml).find("testcase/failure") is not None
+    assert main([*args, "--fail-on", "missing"]) == 0
+    suite = ET.parse(xml).getroot()
+    assert suite.get("failures") == "0"
+    assert suite.find("testcase/failure") is None
+    assert "extra=1" in suite.findtext("testcase/system-out")
+
+
+def test_junit_write_errors_preserve_inputs(tmp_path, capsys):
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text('{"repositories":{"app":["1"]}}')
+    site = {"type": "generic", "url": inventory.name}
+    cfg = write_config(tmp_path, site, site, ["app"])
+    for path in (tmp_path / "config.yaml", inventory, tmp_path / "missing" / "report.xml"):
+        before = path.read_bytes() if path.exists() else None
+        assert main(["-c", cfg, "--junit", str(path)]) == 2
+        assert "cannot write JUnit report" in capsys.readouterr().err
+        assert (path.read_bytes() if path.exists() else None) == before
 
 
 def test_generic_mode_over_http(tmp_path, capsys):

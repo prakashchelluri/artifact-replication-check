@@ -63,19 +63,36 @@ Result: ERRORS (exit 2)
 ## Usage
 
 ```
-artifact-replication-check -c CONFIG [--json] [--digests] [--fail-on {missing,digest,any}]
-                           [--phase {pre,post}] [--timeout SECONDS]
+artifact-replication-check -c CONFIG [--json] [--junit PATH] [--digests]
+                           [--fail-on {missing,digest,any}] [--phase {pre,post}] [--timeout SECONDS]
 ```
 
 | Option | Meaning |
 |---|---|
 | `--json` | Machine-readable report (full digests, every tag) instead of the table. |
+| `--junit PATH` | Also write JUnit XML to a file, with one test case per repository. |
 | `--digests` | Compare manifest digests for tags present on both sites. Same as `compare_digests: true`. |
 | `--fail-on` | `missing`: exit 1 only for missing tags or repositories. `digest`: only for digest mismatches. `any` (default): also for tags that exist only on the target. |
 | `--phase` | `pre` (default): the DNS result is informational. `post`: exit 1 if the DNS name does not point at the target. |
 | `--timeout` | Per-request timeout in seconds. Overrides `timeout:` in the config (default 10). |
 
 Exit codes: `0` in sync, `1` drift found, `2` errors (unreachable site, timeout, auth failure, bad config). Errors win over drift, because a partial answer must not look like a clean one.
+
+### JUnit report for CI
+
+```bash
+artifact-replication-check -c examples/demo-config.yaml --junit replication.xml
+```
+
+The offline demo writes four test cases and exits with code 1. Configure CI to collect
+`replication.xml` even when the command fails. Drift selected by `--fail-on` produces
+a failure, and a repository that could not be checked produces an error. Each case's
+`system-out` shows the repository status and counts, including drift that did not fail
+the check. DNS is a separate, global check: see the console or `--json` and the exit code.
+
+Use a dedicated file in an existing directory. A previous report is overwritten, but
+the config and local inventory files cannot be used as report paths. A write error
+is reported on stderr and exits with code 2.
 
 ### Config
 
@@ -139,4 +156,4 @@ The tests run fully offline against a fake Docker registry built on `http.server
 - Registry auth supports Basic, a static bearer token, and the standard bearer challenge. Cloud-specific credential helpers (ECR, GCR, ACR) are not built in, but you can export a token into `token_env`.
 - Digest checks send one `HEAD` per tag on each site. On repositories with thousands of tags, that is a lot of requests, so leave digests off for a quick first pass.
 - The DNS check uses the local resolver. With GeoDNS, the answer depends on where you run the check, so run it from the affected region (or a host that uses its resolvers).
-- Reads only. It does not trigger or repair replication.
+- Registry access is read-only. The tool does not trigger or repair replication.
